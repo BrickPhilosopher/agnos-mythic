@@ -13,4 +13,7 @@ jobs:
       - name: Byte-compile all Python modules
         run: python3 -c "import pathlib, py_compile; files = sorted(pathlib.Path('.').rglob('*.py')); [py_compile.compile(str(p), doraise=True) for p in files]; print(f'COMPILED {len(files)} files')"
       - name: Run CPU-safe smoke suite
-        run: python3 tests/test_smoke.py
+        run: |
+          python3 tests/test_smoke.py
+          python3 tests/test_universal_loader.py
+          python3 tests/test_hardware_backend.py

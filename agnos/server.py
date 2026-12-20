@@ -8,7 +8,7 @@ Wires the full Agnos Mythic execution stack into a dynamic continuous-batching r
   - 4-Note Semantic Chords + River Flow loop guard + N-gram lookup (`agnos.chords_out`)
 
 Usage:
-  AGNOS_MODEL_DIR=/path/to/model python3 -m agnos.server --host 127.0.0.1 --port 8080 --max-slots 256
+  AGNOS_MODEL_DIR=/path/to/model python3 -m agnos.server --arch auto --device auto --host 127.0.0.1 --port 8080 --max-slots 256
 """
 from __future__ import annotations
 
@@ -249,6 +249,9 @@ def build_http_server(
     gpu_lock: Optional[threading.Lock] = None,
     max_seq_len: Optional[int] = None,
     image_generate_fn: Optional[Callable[..., Tuple[List[int], float, float, dict]]] = None,
+    arch_family: Optional[str] = None,
+    kernel_backend: Optional[str] = None,
+    hardware_backend: Optional[str] = None,
 ) -> HighConcurrencyHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, obj: Any):
@@ -281,6 +284,9 @@ def build_http_server(
                     "spec_mode": ("dflash2" if getattr(model_ref, "dflash2", None) is not None else ("ngram" if getattr(model_ref, "ngram_drafter", None) is not None else "off")),
                     "spec_k": int(getattr(model_ref, "spec_k", 0)),
                     "bf16_fast_gemv": os.environ.get("AGNOS_BF16_FAST_GEMV", "1") == "1",
+                    "arch_family": arch_family,
+                    "kernel_backend": kernel_backend,
+                    "hardware_backend": hardware_backend,
                 })
             elif self.path.startswith("/sidecar/"):
                 if not check_sidecar_bearer_auth(self.headers.get("Authorization")):
@@ -835,8 +841,15 @@ def create_server(
     batch_window_ms: float = 15.0,
     cpu_embed: bool = False,
     gpu_layers: int = -1,
+    arch: str = "auto",
+    device: str = "auto",
 ):
+    from agnos.backend import detect_backend, format_backend_banner
+    from agnos.loader import inspect_model_dir, load_model
     from agnos.modular_cache import ModularStateCache
+
+    hw_backend = detect_backend(device)
+    resolved_device = hw_backend.torch_device
 
     pack_meta_path = os.path.join(model_dir, "PACK_DONE.json")
     pack_meta = {}
@@ -852,10 +865,24 @@ def create_server(
             raw_cfg_meta = json.loads(open(raw_cfg_path).read())
         except Exception:
             raw_cfg_meta = {}
+
+    inspected = None
+    if os.path.isfile(pack_meta_path) or os.path.isfile(raw_cfg_path):
+        try:
+            inspected = inspect_model_dir(model_dir, arch_override=arch, device=device)
+        except ValueError:
+            inspected = None
+
     is_glimmer_q4 = "muse_glimmer" in str(pack_meta.get("model_type", ""))
     is_glimmer_bf16 = (not os.path.isfile(pack_meta_path)) and ("muse_glimmer" in str(raw_cfg_meta.get("model_type", "")))
     is_glimmer = is_glimmer_q4 or is_glimmer_bf16
     is_qwen4_q2 = os.path.isfile(pack_meta_path) and not is_glimmer_q4
+    is_universal = (
+        inspected is not None
+        and not is_glimmer
+        and not is_qwen4_q2
+        and inspected["arch_family"] in ("universal_dense", "deepseek_moe")
+    )
     encode_messages_fn = None
     postprocess_fn = None
     max_prompt_tokens = 12000
@@ -880,7 +907,7 @@ def create_server(
         _sc_gamma = float(os.environ.get("AGNOS_SIDECAR_GAMMA_MAX", "0.09"))
         model = AgnosGlimmerQ4(
             model_dir,
-            device="cuda",
+            device=resolved_device,
             cpu_embed=cpu_embed,
             max_batch_size=max_batch,
             max_seq_len=glimmer_max_seq,
@@ -1087,7 +1114,8 @@ def create_server(
         if not os.path.isfile(tok_path):
             tok_path = os.path.join(model_dir, "tokenizer.json")
         tok = Tokenizer.from_file(tok_path)
-        model = AgnosQwen4Q2(model_dir, device="cuda", use_w8_dense=True, cpu_embed=cpu_embed, gpu_layers=gpu_layers)
+        model = AgnosQwen4Q2(model_dir, device=resolved_device, use_w8_dense=True, cpu_embed=cpu_embed, gpu_layers=gpu_layers)
+        _model_ref = model
         eos_id = model.eos_id
         n_blocks = len(model.blocks)
         mod_cache = ModularStateCache(max_bytes=int(cache_gb * (1024**3)))
@@ -1106,6 +1134,59 @@ def create_server(
             return gens, tp, tg
 
         model_id = "agnos-qwen4-35b-q2"
+    elif is_universal and inspected is not None:
+        from tokenizers import Tokenizer
+
+        tok_path = os.path.join(model_dir, "tokenizer.json")
+        tok = Tokenizer.from_file(tok_path)
+        univ_max_seq = int(os.environ.get("AGNOS_MAX_SEQ_LEN", "4096"))
+        _max_seq_len = univ_max_seq
+        model, info = load_model(
+            model_dir,
+            arch=arch,
+            device=resolved_device,
+            max_seq_len=univ_max_seq,
+            max_batch_size=max_batch,
+            print_banner=False,
+        )
+        _model_ref = model
+        eos_id = int(getattr(model, "eos_token_id", getattr(model, "eos_id", 2)))
+        n_blocks = len(getattr(model, "layers", getattr(model, "blocks", [])))
+        mod_cache = ModularStateCache(max_bytes=int(cache_gb * (1024**3)))
+        max_prompt_tokens = max(256, univ_max_seq - 512)
+
+        def encode_fn(text: str) -> List[int]:
+            return tok.encode(text).ids
+
+        def decode_fn(ids: List[int]) -> str:
+            return tok.decode(ids)
+
+        def generate_batch_fn(
+            prompts: List[List[int]],
+            max_new: int,
+            sampling_params: Optional[List[Tuple[float, float, Optional[int]]]] = None,
+        ) -> Tuple[List[List[int]], float, float]:
+            with _gpu_lock:
+                if sampling_params and any(t > 0.0 for t, _, _ in sampling_params):
+                    gens, tp, tg, _ng, _ = model.generate(
+                        prompts,
+                        max_new=max_new,
+                        eos_id=eos_id,
+                        use_graph=use_graph,
+                        temperatures=[t for t, _, _ in sampling_params],
+                        top_ps=[p for _, p, _ in sampling_params],
+                        seeds=[s for _, _, s in sampling_params],
+                    )
+                else:
+                    gens, tp, tg, _ng, _ = model.generate(
+                        prompts,
+                        max_new=max_new,
+                        eos_id=eos_id,
+                        use_graph=use_graph,
+                    )
+            return gens, tp, tg
+
+        model_id = f"agnos-{info['model_type']}-{info['weight_precision']}"
     else:
         from mistral_common.protocol.instruct.messages import UserMessage
         from mistral_common.protocol.instruct.request import ChatCompletionRequest
@@ -1120,7 +1201,8 @@ def create_server(
 
         tok = MistralTokenizer.from_file(os.path.join(model_dir, "tekken.json"))
         eos_id = tok.instruct_tokenizer.tokenizer.eos_id
-        model = AgnosNemoChonk95B(model_dir, device="cuda")
+        model = AgnosNemoChonk95B(model_dir, device=resolved_device)
+        _model_ref = model
         n_blocks = len(model.blocks)
         mod_cache = ModularStateCache(max_bytes=int(cache_gb * (1024**3)))
 
@@ -1146,7 +1228,7 @@ def create_server(
         max_batch=max_batch,
         batch_window_ms=batch_window_ms,
     )
-    return build_http_server(
+    _srv = build_http_server(
         host=host,
         port=port,
         model_id=model_id,
@@ -1163,12 +1245,34 @@ def create_server(
         gpu_lock=_gpu_lock,
         max_seq_len=_max_seq_len,
         image_generate_fn=_image_generate_fn,
+        arch_family=inspected["arch_family"] if inspected is not None else None,
+        kernel_backend=(
+            getattr(_model_ref, "backend_name", None)
+            or (inspected["kernel_backend"] if inspected is not None else None)
+        ),
+        hardware_backend=hw_backend.name,
     )
+    print(
+        format_backend_banner(
+            hw_backend,
+            getattr(_model_ref, "dtype", None),
+            model_name=model_id,
+        ),
+        flush=True,
+    )
+    return _srv
 
 
 def main():
     ap = argparse.ArgumentParser(description="Agnos Mythic Dynamic Continuous-Batching OpenAI-Compatible Native Safetensors Server")
     ap.add_argument("--model-dir", default=os.environ.get("AGNOS_MODEL_DIR", ""))
+    ap.add_argument("--arch", default="auto", help="Model architecture override (default: auto from config.json)")
+    ap.add_argument(
+        "--device",
+        choices=("auto", "cuda", "rocm", "mps", "cpu"),
+        default=os.environ.get("AGNOS_DEVICE", "auto"),
+        help="Compute hardware backend (default: auto)",
+    )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--beta", type=float, default=0.25, help="Anchor-4 coherent routing beta (hard-capped <= 0.25)")
@@ -1194,6 +1298,8 @@ def main():
         batch_window_ms=args.batch_window_ms,
         cpu_embed=args.cpu_embed,
         gpu_layers=args.gpu_layers,
+        arch=args.arch,
+        device=args.device,
     )
     print(f"[AGNOS-SERVER] listening on http://{args.host}:{args.port} (max_slots={args.max_slots}, max_batch={args.max_batch})", flush=True)
     srv.serve_forever()
