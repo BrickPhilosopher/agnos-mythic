@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.so
+*.o
+*.bak*
+.agnos_sidecar_state/

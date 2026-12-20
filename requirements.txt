@@ -1,0 +1,11 @@
+# Core runtime dependencies for Agnos Mythic
+# The HTTP server uses Python's standard library; model execution and kernels require:
+torch
+safetensors
+tokenizers
+numpy
+pillow
+transformers
+# GPU Triton kernels (imported at module top-level by triton_bf16_dense.py and model_qwen4*.py;
+# install a Triton build matching your ROCm or CUDA toolkit):
+triton>=3.6

@@ -1,0 +1,16 @@
+name: Agnos Mythic CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Byte-compile all Python modules
+        run: python3 -c "import pathlib, py_compile; files = sorted(pathlib.Path('.').rglob('*.py')); [py_compile.compile(str(p), doraise=True) for p in files]; print(f'COMPILED {len(files)} files')"
+      - name: Run CPU-safe smoke suite
+        run: python3 tests/test_smoke.py
