@@ -448,16 +448,13 @@ int agnos_bf16_smallbatch_linear(
     }
 
     if (M <= 32) {
-        if (N <= 8192 && K >= 16384 && scratch &&
-            scratch_bytes >= static_cast<size_t>(2) * mn * sizeof(float)) {
-            constexpr int sk = 2;
-            const int kps = ((K / 64 + sk - 1) / sk) * 64;
-            const int active_sk = (K + kps - 1) / kps;
-            dim3 grid((N + 127) / 128, (M + 31) / 32, active_sk);
-            bf16_wmma_smallbatch_kernel<2, 4, 1, 2, 64, 8, true, true, false>
-                <<<grid, 256, 0, s>>>(Xp, Wp, scratch, M, N, K, kps);
-            launch_splitk_reduce(reinterpret_cast<const float*>(scratch), Yp, mn, active_sk, s);
-            return finish_launch(322);
+        if (N <= 8192) {
+            // 16 waves/CTA (BM=64, BN=64, SWZ_K=true) avoids the M=32 8-wave occupancy dip
+            // and removes split-K FP32 workspace traffic on unified LPDDR5X.
+            dim3 grid((N + 63) / 64, (M + 63) / 64);
+            bf16_wmma_smallbatch_kernel<4, 4, 1, 1, 64, 8, true, false, true>
+                <<<grid, 512, 0, s>>>(Xp, Wp, Yp, M, N, K, K);
+            return finish_launch(644);
         }
         dim3 grid((N + 63) / 64, (M + 31) / 32);
         bf16_wmma_smallbatch_kernel<2, 4, 1, 1, 64, 8, true, false, true>

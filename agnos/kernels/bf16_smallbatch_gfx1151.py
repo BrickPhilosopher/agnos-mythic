@@ -1,7 +1,6 @@
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2026 BrickPhilosopher
 """Optional ctypes wrapper for the gfx1151 Wave32 WMMA BF16 small-batch GEMM kernel.
 
+Targets RDNA 3 / 3.5 Wave32 ``v_wmma_f32_16x16x16_bf16`` (tuned for gfx1151 unified memory).
 Falls back cleanly to ``torch.nn.functional.linear`` (hipBLASLt) whenever the
 compiled shared library is absent, running on non-gfx1151 hardware, or when the
 tensor shape/alignment falls outside the kernel scope (e.g. narrow N < 4096 or M > 64).
@@ -28,6 +27,54 @@ KERNEL_NAMES = {
 }
 
 DEFAULT_SO_PATH = Path(__file__).resolve().parent / "libgfx1151_bf16_smallbatch_gemm.so"
+
+
+def is_supported_shape(M: int, N: int, K: int) -> bool:
+    """Return True if (M, N, K) satisfies the HIP kernel dispatch bounds."""
+    return 0 < M <= 64 and N >= 4096 and K >= 64 and (K & 63) == 0
+
+
+def required_scratch_bytes(M: int, N: int, K: int) -> int:
+    """Return minimum FP32 split-K scratch buffer size in bytes for (M, N, K)."""
+    if not is_supported_shape(M, N, K):
+        return 0
+    if N <= 8192 and K >= 16384:
+        if M <= 16:
+            return 4 * M * N * 4
+        if M > 32:
+            return 2 * M * N * 4
+    return 0
+
+
+def select_kernel_id(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    scratch_bytes: int = 0,
+    aligned: bool = True,
+) -> int:
+    """Mirror the C++ kernel selection logic in gfx1151_bf16_smallbatch_gemm.hip."""
+    if not aligned or not is_supported_shape(M, N, K):
+        return 0
+    need = required_scratch_bytes(M, N, K)
+    if M <= 16:
+        if N <= 8192 and K <= 4096:
+            return 162
+        if N <= 8192 and K >= 16384 and scratch_bytes >= need:
+            return 163
+        return 164
+    if M <= 32:
+        if N <= 8192:
+            return 644
+        return 323
+    if N <= 8192 and K >= 16384 and scratch_bytes >= need:
+        return 642
+    if N <= 8192 and K <= 4096:
+        return 643
+    if N <= 8192:
+        return 644
+    return 645
 
 
 class SmallBatchBF16Module:
@@ -75,11 +122,11 @@ class SmallBatchBF16Module:
 
         N, K = int(w.shape[0]), int(w.shape[1])
         M = int(x.numel() // K)
-        if M <= 0 or M > 64 or N < 4096 or K < 64 or (K & 63) != 0:
+        if not is_supported_shape(M, N, K):
             return F.linear(x, w), 0
 
         out = torch.empty((M, N), device=x.device, dtype=torch.bfloat16)
-        need_bytes = 4 * M * N * 4 if (N <= 8192 and K >= 16384) else 0
+        need_bytes = required_scratch_bytes(M, N, K)
         scratch = self._get_scratch(x.device, need_bytes) if need_bytes > 0 else None
         scratch_ptr = ctypes.c_void_p(scratch.data_ptr()) if scratch is not None else ctypes.c_void_p(0)
         scratch_bytes = scratch.numel() * 4 if scratch is not None else 0
