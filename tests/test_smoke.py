@@ -329,9 +329,23 @@ def test_repro_harness_imports() -> None:
         assert ("rex" + "l3") not in key
 
 
+
+
+def test_smallbatch_bf16_kernel_present() -> None:
+    hip = ROOT / "agnos" / "kernels" / "gfx1151_bf16_smallbatch_gemm.hip"
+    assert hip.is_file(), f"Missing HIP kernel: {hip}"
+    src = hip.read_text(encoding="utf-8")
+    assert "agnos_bf16_smallbatch_linear" in src
+    assert "sleep" not in src.lower()
+    import agnos.kernels.bf16_smallbatch_gfx1151 as sb
+    assert 0 in sb.KERNEL_NAMES
+    assert sb.KERNEL_NAMES[0] == "hipblaslt_fallback"
+
+
 if __name__ == "__main__":
     test_python_compiles()
     test_hip_kernel_present()
+    test_smallbatch_bf16_kernel_present()
     test_core_cpu_imports()
     test_tessera_in_compaction()
     test_chords_ngram_lookup()

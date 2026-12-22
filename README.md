@@ -19,6 +19,7 @@ All numbers below are wall-clock measurements on **AMD Ryzen AI Max+ 395 (Strix 
 | Component | Module | Measured Result | Notes |
 |---|---|---:|---|
 | **Cooperative BF16 GEMV HIP Kernel** | `agnos/kernels/bf16_gemv_gfx1151.hip` | **240.5 GB/s peak (93.9% of 256 GB/s wire limit)** | **1.18x–2.11x** on non-launch-bound shapes (**1.18x–1.53x** on ≥100 MB shapes); **5.04x** peak on launch-bound `(512, 6656)` vs `hipBLASLt` (`F.linear`, cold L3-flushed, `cos > 0.99999`) |
+| **Wave32 BF16 Small-Batch GEMM (`M=16/32/64`)** | `agnos/kernels/gfx1151_bf16_smallbatch_gemm.hip` | **1.42x–1.69x** full 52L+`lm_head` speedup (**207.6 GB/s** peak on `lm_head`) | **15/15** wins on main projections (`N >= 4096`), **1.24x–2.39x** min / **1.26x–2.59x** med vs `hipBLASLt`, **<= 1 BF16 ULP**; narrow `N < 4096` falls back cleanly to `hipBLASLt` |
 | **DFlash-2 Speculative Verify (`K=7`)** | `agnos/spec_verify.py` | **13.96 tok/s avg / 18.23 tok/s peak** (187 GB system) | Matched same-run baseline table below; **448/448** observed greedy parity across 3 test prompts + 2048 sliding-window wrap |
 | **Hadamard 4-bit KV + Modular Prefix Cache** | `agnos/kv_hadamard.py`, `agnos/modular_cache.py` | **4.5x–5.8x prefill speedup** | Orthonormal FWHT + group-32 symmetric 4-bit KV (`~3.6x` smaller KV RAM) + LRU prefix reuse |
 | **W8A16 Dense & MoE Kernels (Dual-Vendor)** | `agnos/kernels/triton_*.py` | **235.0 GB/s** Strix Halo / **310.6 GB/s** RTX 3060 | Portable Triton kernels: W4A16, W8A16, MXFP4, FP8, Q2-G64 MoE, GDP/Conv1D, Tree-WY, HC-Stream |
@@ -38,6 +39,31 @@ Measured cold (48 MiB RO L3-flushed) on AMD Strix Halo (`gfx1151`):
 | Fused `gate_up + SiLU` | `(8, 1, 1)` | **234.4 GB/s** | 199.3 GB/s | **1.176x** |
 
 *Non-launch-bound shapes achieve **1.18x–2.11x** speedup over `hipBLASLt` (**1.18x–1.53x** on ≥100 MB shapes); the **5.04x** peak occurs strictly on the launch-bound `(512, 6656)` shape.*
+
+### Per-Shape `gfx1151` Wave32 BF16 Small-Batch GEMM (`M=16, 32, 64`) vs `hipBLASLt`
+
+Measured cold (128 MiB MALL/L3-flushed, ROCm 7.2 / PyTorch 2.11) on AMD Strix Halo (`gfx1151`, `AMD Radeon 8065S`), zero weight repacking, FP32 accumulation with RNE BF16 output (`<= 1 BF16 ULP` vs `F.linear` across all dispatched shapes). Reproduce with `benchmarks/bench_gfx1151_bf16_smallbatch.py`.
+
+| Projection `(N, K)` | `M` | Kernel | `hipBLASLt` min (GB/s) | Agnos min (GB/s) | Speedup (min / med) | Max ULP |
+|---|---:|---|---:|---:|---:|---:|
+| `ffn_down (6656, 19968)` | 16 | `m16_w4_64_p8_sk4` | 5.712 ms (46.5) | **2.390 ms (111.2)** | **2.39x / 2.07x** | 1 |
+| `ffn_down (6656, 19968)` | 32 | `m32_w8_128_p8_sk2` | 3.236 ms (82.1) | **2.095 ms (126.9)** | **1.54x / 1.64x** | 1 |
+| `ffn_down (6656, 19968)` | 64 | `m64_w16_128_p8_sk2` | 3.267 ms (81.4) | **1.533 ms (173.4)** | **2.13x / 2.08x** | 1 |
+| `ffn_gate_up_fused (39936, 6656)` | 16 | `m16_w4_64_p8_swz` | 4.033 ms (131.8) | **3.088 ms (172.1)** | **1.31x / 1.39x** | 1 |
+| `ffn_gate_up_fused (39936, 6656)` | 32 | `m32_w8_64_p8_swz` | 3.738 ms (142.2) | **2.848 ms (186.7)** | **1.31x / 1.32x** | 1 |
+| `ffn_gate_up_fused (39936, 6656)` | 64 | `m64_w16_128_p8_nt` | 4.084 ms (130.2) | **2.931 ms (181.4)** | **1.39x / 1.46x** | 1 |
+| `attn_q_gate (8192, 6656)` | 16 | `m16_w4_64_p8_swz` | 1.022 ms (106.7) | **0.792 ms (137.6)** | **1.29x / 1.27x** | 1 |
+| `attn_q_gate (8192, 6656)` | 32 | `m32_w8_64_p8_swz` | 1.012 ms (107.7) | **0.711 ms (153.4)** | **1.42x / 1.50x** | 1 |
+| `attn_q_gate (8192, 6656)` | 64 | `m64_w16_64_p8_swz` | 1.172 ms (93.1) | **0.740 ms (147.4)** | **1.58x / 1.73x** | 1 |
+| `attn_o (6656, 4096)` | 16 | `m16_64_nt_swz` | 0.867 ms (62.9) | **0.372 ms (146.8)** | **2.33x / 2.25x** | 1 |
+| `attn_o (6656, 4096)` | 32 | `m32_w8_64_p8_swz` | 0.895 ms (60.9) | **0.446 ms (122.3)** | **2.01x / 2.03x** | 1 |
+| `attn_o (6656, 4096)` | 64 | `m64_w16_64_p8_swz` | 0.916 ms (59.5) | **0.395 ms (138.0)** | **2.32x / 2.59x** | 1 |
+| `attn_kv (512, 6656)` | 16/32/64 | `hipblaslt_fallback` | 0.443–0.455 ms | fallback (`N < 4096`) | **1.00x / 1.00x** | 0 |
+| `lm_head (202048, 6656)` | 16 | `m16_w4_64_p8_swz` | 17.115 ms (157.2) | **12.958 ms (207.6)** | **1.32x / 1.33x** | 1 |
+| `lm_head (202048, 6656)` | 32 | `m32_w8_64_p8_swz` | 17.294 ms (155.5) | **13.901 ms (193.5)** | **1.24x / 1.26x** | 1 |
+| `lm_head (202048, 6656)` | 64 | `m64_w16_128_p8_nt` | 18.423 ms (146.0) | **14.299 ms (188.1)** | **1.29x / 1.30x** | 1 |
+
+**Full 52-layer + `lm_head` weighted totals:** `M=16`: `645.12 ms -> 381.40 ms` (**1.692x min / 1.643x med**, 5/5 wins) | `M=32`: `502.16 ms -> 354.10 ms` (**1.418x min / 1.463x med**, 5/5 wins) | `M=64`: `532.84 ms -> 329.15 ms` (**1.619x min / 1.679x med**, 5/5 wins). Max speedup across all published small-batch shapes: **2.39x min / 2.59x med** (<= 3.00x).
 
 ### Matched DFlash-2 Speculative Decode Runs (`K=7`, BF16 30B Target)
 
@@ -115,6 +141,8 @@ agnos/
 ├── pack_qwen4_q2g64.py            # Offline FP8/BF16 -> Q2-G64 MoE packer
 └── kernels/
     ├── bf16_gemv_gfx1151.hip      # Cooperative non-temporal BF16 GEMV/GEMM + fused norms + DFlash-2 selector
+    ├── gfx1151_bf16_smallbatch_gemm.hip # General-purpose Wave32 WMMA BF16 small-batch GEMM (M<=64, N>=4096)
+    ├── bf16_smallbatch_gfx1151.py # Optional ctypes wrapper for the gfx1151 small-batch BF16 kernel
     ├── triton_bf16_dense.py       # HIP/Triton dispatch wrapper for BF16 linear & fused ops
     ├── triton_w4_dense.py         # Triton W4A16 (INT4 group-quant) dense linear kernels
     ├── triton_w8a16_linear.py     # Triton W8A16 (INT8) dense linear kernels
@@ -126,7 +154,8 @@ agnos/
     ├── triton_tree_wy.py          # Triton tree-structured WY transform kernel
     └── triton_hc_stream.py        # Fused hyper-connection stream read/RMSNorm/write kernel
 benchmarks/
-└── bench_repro.py                 # Local GPU memcpy bandwidth probe & receipt printer
+├── bench_repro.py                 # Local GPU memcpy bandwidth probe & receipt printer
+└── bench_gfx1151_bf16_smallbatch.py # Cold MALL-flushed gfx1151 BF16 small-batch GEMM parity & benchmark
 tests/
 ├── test_smoke.py                  # CPU-safe compile, import, kernel-presence & unit smoke suite
 ├── test_universal_loader.py       # Registry, KV-cache math & torch-gated Llama/Gemma/DeepSeek parity tests
@@ -143,6 +172,11 @@ tests/
 hipcc -O3 --shared -fPIC --offload-arch=gfx1151 \
   agnos/kernels/bf16_gemv_gfx1151.hip \
   -o agnos/kernels/libbf16_gemv_gfx1151.so
+
+# Optional Wave32 WMMA BF16 small-batch GEMM (M<=64, N>=4096)
+hipcc -O3 --shared -fPIC --offload-arch=gfx1151 \
+  agnos/kernels/gfx1151_bf16_smallbatch_gemm.hip \
+  -o agnos/kernels/libgfx1151_bf16_smallbatch_gemm.so
 ```
 
 When `libbf16_gemv_gfx1151.so` is absent or running on NVIDIA/CPU, `agnos/kernels/triton_bf16_dense.py` automatically falls back to `torch.nn.functional.linear`.

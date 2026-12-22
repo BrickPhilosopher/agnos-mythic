@@ -297,6 +297,11 @@ def bf16_linear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         return mod.hip_bf16_gemv_m1(x, w, cfg[0], cfg[1], cfg[2]).reshape(*x.shape[:-1], N)
     if 2 <= M <= _MAX_FAST_M and N >= 512:
         return mod.hip_bf16_gemm_nt(x, w).reshape(*x.shape[:-1], N)
+    if _MAX_FAST_M < M <= 64 and N >= 4096 and (K & 63) == 0:
+        from agnos.kernels.bf16_smallbatch_gfx1151 import get_smallbatch_bf16_mod
+        sb_mod = get_smallbatch_bf16_mod()
+        if sb_mod is not None:
+            return sb_mod.linear(x, w)
     return F.linear(x, w)
 
 
